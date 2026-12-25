@@ -189,8 +189,50 @@ export class Memory {
   setAlert(actor, on) { if (on) writeAtomic(this.alertFile(actor), JSON.stringify({ blocked: true })); else if (fs.existsSync(this.alertFile(actor))) fs.unlinkSync(this.alertFile(actor)); }
 }
 export function expandHome(value) { return value === '~' ? os.homedir() : value.startsWith('~/') ? path.join(os.homedir(), value.slice(2)) : value; }
-export function loadConfig(configPath = path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi/agent'), 'pi-simple-memory.json')) {
-  const data = jsonFile(configPath);
-  if (!data || typeof data.repository !== 'string' || !data.repository.trim()) failure(`Set {"repository":"~/path/to/memory-repo"} in ${configPath}`);
-  return new Memory(expandHome(data.repository));
+export const agentDir = () => process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi/agent');
+export const defaultRepository = () => path.join(agentDir(), 'memory-repo');
+export const defaultConfigPath = () => path.join(agentDir(), 'pi-simple-memory.json');
+const pathError = (detail) => failure(`Memory repository path may be incorrect (记忆库路径可能设置不正确): ${detail}`);
+
+/** Called at Pi session startup. Never initialize a non-empty, non-Git directory. */
+export function initializeMemory(configPath = defaultConfigPath()) {
+  let data;
+  try { data = jsonFile(configPath); }
+  catch (e) { pathError(`Cannot read config ${configPath}: ${e.message}`); }
+  if (data !== null && (typeof data !== 'object' || Array.isArray(data) || typeof data.repository !== 'string' || !data.repository.trim())) {
+    pathError(`Invalid config ${configPath}; expected {"repository":"~/path/to/repo"}`);
+  }
+  const configured = data !== null;
+  const target = path.resolve(expandHome(configured ? data.repository : defaultRepository()));
+  let exists = false;
+  try { fs.lstatSync(target); exists = true; }
+  catch (e) { if (e.code !== 'ENOENT') pathError(`${target}: ${e.message}`); }
+  if (exists) {
+    try { if (!fs.statSync(target).isDirectory()) pathError(`${target} is a file, not a directory`); }
+    catch (e) { if (e.message?.includes('记忆库路径可能设置不正确')) throw e; pathError(`${target}: ${e.message}`); }
+  }
+  let initialize = !exists;
+  if (exists) {
+    let entries;
+    try { entries = fs.readdirSync(target); }
+    catch (e) { pathError(`Cannot inspect ${target}: ${e.message}`); }
+    initialize = entries.length === 0;
+    if (!initialize) {
+      let top;
+      try { top = git(target, ['rev-parse', '--show-toplevel']); }
+      catch { pathError(`${target} is non-empty and is not a Git repository`); }
+      if (fs.realpathSync(top) !== fs.realpathSync(target)) pathError(`${target} is not the root of its own Git repository`);
+      try { git(target, ['rev-parse', 'HEAD']); }
+      catch { pathError(`${target} is a Git repository without an initial commit; initialize it manually`); }
+    }
+  }
+  if (initialize) {
+    try {
+      if (!exists) fs.mkdirSync(target, { recursive: true });
+      git(target, ['init', '-b', 'main']);
+      git(target, ['-c', 'user.name=pi-simple-memory', '-c', 'user.email=pi-simple-memory@localhost', 'commit', '--allow-empty', '-m', 'Initialize memory repository']);
+    } catch (e) { pathError(`Could not initialize ${target}: ${e.message}`); }
+  }
+  try { return { memory: new Memory(target), initialized: initialize, repository: target, configured }; }
+  catch (e) { pathError(`${target}: ${e.message}`); }
 }

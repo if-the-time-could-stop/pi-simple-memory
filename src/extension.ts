@@ -1,26 +1,38 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { loadConfig } from './core.mjs';
+import { initializeMemory, type Memory } from './core.mjs';
 
 const widgetKey = 'pi-simple-memory-pending';
 const actorOf = (ctx: ExtensionContext) => ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId();
-function render(ctx: ExtensionContext) {
-  try {
-    const memory = loadConfig();
-    ctx.ui.setWidget(widgetKey, memory.hasAlert(actorOf(ctx))
-      ? ['⚠ Memory write was blocked in this session. Ask the agent to retry and commit, or use /memory-dismiss to hide this reminder.']
-      : undefined);
-  } catch { ctx.ui.setWidget(widgetKey, undefined); }
+function render(ctx: ExtensionContext, memory: Memory | null) {
+  ctx.ui.setWidget(widgetKey, memory?.hasAlert(actorOf(ctx))
+    ? ['⚠ Memory write was blocked in this session. Ask the agent to retry and commit, or use /memory-dismiss to hide this reminder.']
+    : undefined);
 }
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }] });
-const error = (cause: unknown) => result({ error: cause instanceof Error ? cause.message : String(cause) });
+const error = (cause: unknown) => ({ ...result({ error: cause instanceof Error ? cause.message : String(cause) }), isError: true });
 
 export default function (pi: ExtensionAPI) {
-  pi.on('session_start', (_event, ctx) => render(ctx));
+  let memory: Memory | null = null;
+  let startupError = 'Memory is unavailable: Pi startup has not finished.';
+  pi.on('session_start', (_event, ctx) => {
+    try {
+      const initialized = initializeMemory();
+      memory = initialized.memory;
+      startupError = '';
+      if (initialized.initialized) ctx.ui.notify(`Memory repository did not exist or was empty. Created a new Git repository at ${initialized.repository}. Check that the configured path is correct.`, 'warning');
+    } catch (e) {
+      memory = null;
+      startupError = e instanceof Error ? e.message : String(e);
+      ctx.ui.notify(startupError, 'error');
+    }
+    render(ctx, memory);
+  });
+  const ready = () => { if (!memory) throw new Error(startupError); return memory; };
   pi.registerCommand('memory-dismiss', {
     description: 'Hide this session’s blocked-memory-write reminder (does not change the repository)',
     handler: async (_args, ctx) => {
-      try { loadConfig().setAlert(actorOf(ctx), false); render(ctx); ctx.ui.notify('Memory reminder hidden; no memory was written.', 'info'); }
+      try { ready().setAlert(actorOf(ctx), false); render(ctx, memory); ctx.ui.notify('Memory reminder hidden; no memory was written.', 'info'); }
       catch (e) { ctx.ui.notify(e instanceof Error ? e.message : String(e), 'error'); }
     },
   });
@@ -29,7 +41,7 @@ export default function (pi: ExtensionAPI) {
     description: 'Read the durable, human-editable Git memory repository. Use query to find relevant files, then file_id to read the complete current text and revision before editing; status reports pending writes. Search excerpts are not authoritative. Uncommitted content may be incomplete. Use memory when a task involves local setup, paths, servers, deployments, or prior operating decisions.',
     parameters: Type.Object({ query: Type.Optional(Type.String()), file_id: Type.Optional(Type.String()), status: Type.Optional(Type.Boolean()) }),
     async execute(_id, params, _signal, _update, ctx) {
-      try { return result(loadConfig().load(params, actorOf(ctx))); } catch (e) { return error(e); }
+      try { return result(ready().load(params, actorOf(ctx))); } catch (e) { return error(e); }
     },
   });
   pi.registerTool({
@@ -40,14 +52,11 @@ export default function (pi: ExtensionAPI) {
       Type.Object({ operation: Type.Literal('create'), path: Type.String({ description: 'Relative .md path within the memory repository' }), content: Type.String() }),
     ])) }),
     async execute(_id, params, _signal, _update, ctx) {
-      try { return result(loadConfig().store(params, actorOf(ctx))); }
+      try { return result(ready().store(params, actorOf(ctx))); }
       catch (e) {
-        try {
-          const memory = loadConfig();
-          if (e instanceof Error && /owned by another session|already dirty with unmanaged edits|operation is in progress/.test(e.message)) {
-            memory.setAlert(actorOf(ctx), true); render(ctx);
-          }
-        } catch {}
+        if (memory && e instanceof Error && /owned by another session|already dirty with unmanaged edits|operation is in progress/.test(e.message)) {
+          try { memory.setAlert(actorOf(ctx), true); render(ctx, memory); } catch {}
+        }
         return error(e);
       }
     },
@@ -58,8 +67,8 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({ message: Type.String() }),
     async execute(_id, params, _signal, _update, ctx) {
       try {
-        const memory = loadConfig(); const value = memory.commit(params, actorOf(ctx));
-        memory.setAlert(actorOf(ctx), false); render(ctx);
+        const value = ready().commit(params, actorOf(ctx));
+        memory!.setAlert(actorOf(ctx), false); render(ctx, memory);
         return result(value);
       } catch (e) { return error(e); }
     },

@@ -4,26 +4,23 @@ A small, Git-backed persistent-memory extension for Pi. No system-prompt changes
 
 ## Set up
 
-Requires Pi, Node.js, and Git. Make a **separate memory repository** with an initial commit:
+Requires Pi, Node.js, and Git. Install the package:
 
 ```sh
-mkdir -p ~/portable/memory && cd ~/portable/memory
-git init
-printf '# Memory\n\nVerified durable facts only.\n' > README.md
-git add README.md && git commit -m 'Initialize memory repository'
-mkdir -p ~/.pi/agent
-printf '{"repository":"%s"}\n' "$HOME/portable/memory" > ~/.pi/agent/pi-simple-memory.json
+pi install git:github.com/if-the-time-could-stop/pi-simple-memory
+# Or try a local checkout:
+pi -e ./src/extension.ts
 ```
 
-Only one setting currently exists: `repository`, an absolute or `~/`-relative path to that repository. Pi's agent directory may be changed with `PI_CODING_AGENT_DIR`; in that case place `pi-simple-memory.json` there as well. For local use:
+The default memory repository is **`~/.pi/agent/memory-repo`** (under `PI_CODING_AGENT_DIR` when set). No config file is necessary. To choose another path, create `~/.pi/agent/pi-simple-memory.json`:
 
-```sh
-pi install ~/portable/working/pi-simple-memory
-# Or test without installing:
-pi -e ~/portable/working/pi-simple-memory/src/extension.ts
+```json
+{ "repository": "~/portable/memory" }
 ```
 
-Restart Pi or use `/reload` after installing. The plugin is not an instruction file; it does not modify `AGENTS.md` or the system prompt.
+Only one setting currently exists: `repository`, an absolute or `~/`-relative path. Pi's agent directory may be changed with `PI_CODING_AGENT_DIR`; in that case place `pi-simple-memory.json` there. The memory repository is **separate** from this extension's source repository.
+
+Restart Pi or use `/reload` after installing or changing the config. On Pi startup, if the selected repository path does not exist or is an **empty directory**, the extension creates it, initializes Git and makes an empty initial commit. Pi immediately displays a warning so you can catch a typo in the path. An existing nonempty Git repository with an initial commit is left intact. An existing file, a nonempty non-Git directory, a nested directory inside another Git repository, or invalid config is an error: **all memory tools refuse calls** and report that the repository path may be incorrect. The extension never initializes or overwrites such paths. The plugin is not an instruction file; it does not modify `AGENTS.md` or the system prompt.
 
 > The extension reads `PI_CODING_AGENT_DIR` when set, otherwise `~/.pi/agent`. If you use only Pi's `--agent-dir` flag, set `PI_CODING_AGENT_DIR` to the same directory for this plugin.
 
@@ -53,7 +50,7 @@ If the owner session is gone, inspect the diff, then manually commit, reset, or 
 - Normal operations require the memory repository to start clean. A separate short filesystem mutex serializes each store/commit, but is not held for the whole conversation.
 - Files are written via temporary files and rename, so readers do not see a half-written file. A batch is validated before writes and rolled back on ordinary I/O failure; filesystem power loss cannot be made fully transactional by this simple plugin. Git remains the recovery mechanism.
 - Only Markdown files are indexed. Individual Markdown files are limited to 1 MiB; search returns up to 20 results. File IDs are derived from relative paths and change if a file is renamed outside the plugin.
-- Avoid storing secrets. The tool description instructs the agent not to do so, but this is **not a secret scanner or security boundary**. Review diffs before pushing a private memory repository anywhere.
+- Avoid storing secrets. The tool description instructs the agent not to do so, but this is **not a secret scanner or security boundary**. Review diffs before publishing or pushing a memory repository anywhere.
 - Actor identity follows the Pi session file (or session ID for ephemeral sessions). The journal is for accidental-conflict prevention, not authentication against a malicious local process.
 
 ## Development
@@ -61,3 +58,5 @@ If the owner session is gone, inspect the diff, then manually commit, reset, or 
 ```sh
 npm test
 ```
+
+License: MIT (see [LICENSE](LICENSE)).
