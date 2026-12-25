@@ -29,6 +29,13 @@ function safePath(root, relative) {
   }
   return abs;
 }
+function pruneEmptyParents(root, file) {
+  let dir = path.dirname(file);
+  while (dir !== root) {
+    try { fs.rmdirSync(dir); } catch { break; }
+    dir = path.dirname(dir);
+  }
+}
 function listMarkdown(root, dir = root) {
   const files = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -47,6 +54,7 @@ export class Memory {
     this.gitdir = path.resolve(this.root, git(this.root, ['rev-parse', '--git-dir']));
     this.ownerFile = path.join(this.gitdir, 'pi-simple-memory-owner.json');
     this.lockDir = path.join(this.gitdir, 'pi-simple-memory-mutex');
+    this.readReceipts = new Map(); // Full-file reads, scoped to this Pi process and actor.
   }
   snapshot() { return { owner: jsonFile(this.ownerFile), head: git(this.root, ['rev-parse', 'HEAD']), dirty: git(this.root, ['status', '--porcelain=v1', '--untracked-files=all']) }; }
   withLock(fn) {
@@ -58,11 +66,12 @@ export class Memory {
   load({ query, file_id, status = false }, actor) {
     const state = this.snapshot();
     const overview = { dirty: !!state.dirty, pending_own: state.owner?.actor === actor, pending_other: !!state.owner && state.owner.actor !== actor, unmanaged_changes: !!state.dirty && !state.owner, write_in_progress: fs.existsSync(this.lockDir) }; 
-    if (status) return { ...overview, files: state.owner?.actor === actor ? state.owner.files.map(p => ({ file_id: idFor(p), path: p })) : [] };
+    if (status) return { ...overview, files: state.owner?.actor === actor ? state.owner.files.map(p => ({ file_id: idFor(p), path: p, deleted: state.owner.revisions[p] === null })) : [] };
     if (file_id) {
       const relative = this.resolve(file_id);
       if (!relative) failure('Unknown file_id; search again');
       const bytes = fs.readFileSync(safePath(this.root, relative));
+      if (!fs.existsSync(this.lockDir)) this.readReceipts.set(`${actor}:${file_id}`, revision(bytes));
       return { file_id, path: relative, revision: revision(bytes), content: bytes.toString('utf8'), warning: fs.existsSync(this.lockDir) ? 'A memory write is in progress; reread this file before relying on it.' : state.owner?.actor !== actor && state.owner?.files.includes(relative) ? 'This file contains another session’s uncommitted edits; its content may not yet be final.' : undefined, unmanaged_changes: overview.unmanaged_changes };
     }
     const q = String(query ?? '').trim().toLowerCase();
@@ -96,7 +105,7 @@ export class Memory {
         if (edit.operation === 'create') {
           relative = edit.path;
           safePath(this.root, relative);
-          if (this.resolve(idFor(relative))) failure(`File already exists: ${relative}`);
+          if (this.resolve(idFor(relative)) || state.owner?.files.includes(relative)) failure(`File already exists or has pending changes: ${relative}`);
           if (typeof edit.content !== 'string' || !edit.content.trim()) failure('Create requires non-empty content');
           if (plans.has(relative)) failure('Only one create per path is permitted');
           plans.set(relative, { original: null, text: edit.content, expected: null, replacements: [] });
@@ -130,7 +139,8 @@ export class Memory {
       if (state.owner) {
         if (state.dirty !== git(this.root, ['status', '--porcelain=v1', '--untracked-files=all'])) failure('Worktree changed during validation');
         for (const [relative, digest] of Object.entries(state.owner.revisions)) {
-          if (!fs.existsSync(safePath(this.root, relative)) || revision(fs.readFileSync(safePath(this.root, relative))) !== digest) failure('Pending memory file changed outside the plugin; inspect manually');
+          const present = fs.existsSync(safePath(this.root, relative));
+          if (digest === null ? present : !present || revision(fs.readFileSync(safePath(this.root, relative))) !== digest) failure('Pending memory file changed outside the plugin; inspect manually');
         }
       }
       const written = [];
@@ -143,7 +153,7 @@ export class Memory {
           written.push([absolute, plan.original]);
         }
         const files = [...new Set([...(state.owner?.files ?? []), ...changed.map(([p]) => p)])].sort();
-        const revisions = Object.fromEntries(files.map(p => [p, revision(fs.readFileSync(safePath(this.root, p)))]));
+        const revisions = Object.fromEntries(files.map(p => [p, fs.existsSync(safePath(this.root, p)) ? revision(fs.readFileSync(safePath(this.root, p))) : null]));
         writeAtomic(this.ownerFile, JSON.stringify({ actor, head: state.head, files, revisions }, null, 2));
         ownerUpdated = true;
         return { stored: changed.map(([p, plan]) => ({ file_id: idFor(p), path: p, revision: revision(Buffer.from(plan.text)) })), pending_commit: true, diff: git(this.root, ['diff', '--no-ext-diff', '--', ...files]) + (changed.some(([, p]) => p.original === null) ? '\nNew files are not shown by git diff until committed; inspect with memory_load.' : '') };
@@ -153,8 +163,67 @@ export class Memory {
           else fs.unlinkSync(this.ownerFile);
         }
         for (const [absolute, original] of written.reverse()) {
-          if (original === null) fs.unlinkSync(absolute); else writeAtomic(absolute, original);
+          if (original === null) { fs.unlinkSync(absolute); pruneEmptyParents(this.root, absolute); }
+          else writeAtomic(absolute, original);
         }
+        throw error;
+      }
+    });
+  }
+  deletionFile(actor) { return path.join(this.gitdir, `pi-simple-memory-deletions-${hash(actor).slice(0,24)}.json`); }
+  pendingDeletions(actor) { return jsonFile(this.deletionFile(actor)); }
+  acknowledgeDeletions(actor) { const file = this.deletionFile(actor); if (fs.existsSync(file)) fs.unlinkSync(file); }
+  markDeletionsNotified(actor) {
+    const notice = this.pendingDeletions(actor);
+    if (notice && !notice.notified) writeAtomic(this.deletionFile(actor), JSON.stringify({ ...notice, notified: true }));
+    return notice;
+  }
+  delete({ file_id, expected_revision, expected_content }, actor) {
+    return this.withLock(() => {
+      if (typeof file_id !== 'string' || typeof expected_revision !== 'string' || typeof expected_content !== 'string') failure('Delete requires file_id, expected_revision, and the complete expected_content from memory_load');
+      const state = this.snapshot();
+      if (state.owner && state.owner.actor !== actor) failure('Memory repository has uncommitted edits owned by another session. Nothing was deleted.');
+      if (state.owner && state.owner.head !== state.head) failure('HEAD changed since the pending memory edits; inspect manually.');
+      if (!state.owner && state.dirty) failure('Memory repository is already dirty with unmanaged edits. Nothing was deleted.');
+      if (git(this.root, ['diff', '--cached', '--name-only'])) failure('Index has externally staged changes; inspect manually');
+      const names = git(this.root, ['status', '--porcelain=v1', '-z', '--untracked-files=all']).split('\0').filter(Boolean).map(e => e.slice(3));
+      if (state.owner && (names.some(p => !state.owner.files.includes(p)) || state.owner.files.some(p => !names.includes(p)))) failure('Worktree has changes outside pending memory edits; inspect manually');
+      const relative = this.resolve(file_id);
+      if (!relative) failure('Unknown file_id; reload the full file before deletion');
+      const absolute = safePath(this.root, relative);
+      const original = fs.readFileSync(absolute);
+      if (this.readReceipts.get(`${actor}:${file_id}`) !== expected_revision) failure('Deletion requires a full-file memory_load by this session at this exact revision');
+      if (revision(original) !== expected_revision || original.toString('utf8') !== expected_content) failure('Deletion content or revision changed; reload the complete file');
+      if (!git(this.root, ['ls-files', '-z', '--cached', '--', relative]).split('\0').includes(relative)) failure('Cannot delete an uncommitted new file; commit it first or resolve it manually');
+      if (state.owner) for (const [p, digest] of Object.entries(state.owner.revisions)) {
+        const present = fs.existsSync(safePath(this.root, p));
+        if (digest === null ? present : !present || revision(fs.readFileSync(safePath(this.root, p))) !== digest) failure('Pending memory file changed outside the plugin; inspect manually');
+      }
+      const noticeFile = this.deletionFile(actor);
+      const previousNotice = this.pendingDeletions(actor);
+      const backup = path.join(this.gitdir, `pi-simple-memory-delete-${crypto.randomUUID()}`);
+      let ownerUpdated = false;
+      let noticeUpdated = false;
+      fs.renameSync(absolute, backup);
+      try {
+        const files = [...new Set([...(state.owner?.files ?? []), relative])].sort();
+        const revisions = Object.fromEntries(files.map(p => [p, p === relative ? null : state.owner.revisions[p]]));
+        writeAtomic(this.ownerFile, JSON.stringify({ actor, head: state.head, files, revisions }, null, 2));
+        ownerUpdated = true;
+        writeAtomic(noticeFile, JSON.stringify({ paths: [...new Set([...(previousNotice?.paths ?? []), relative])], notified: false }));
+        noticeUpdated = true;
+        const diff = git(this.root, ['diff', '--no-ext-diff', '--', relative]);
+        fs.unlinkSync(backup);
+        pruneEmptyParents(this.root, absolute); // Only removes genuinely empty directories.
+        return { deleted: { file_id, path: relative }, pending_commit: true, diff, user_notice_pending: true };
+      } catch (error) {
+        if (noticeUpdated) {
+          if (previousNotice) writeAtomic(noticeFile, JSON.stringify(previousNotice)); else fs.unlinkSync(noticeFile);
+        }
+        if (ownerUpdated) {
+          if (state.owner) writeAtomic(this.ownerFile, JSON.stringify(state.owner, null, 2)); else fs.unlinkSync(this.ownerFile);
+        }
+        if (fs.existsSync(backup)) fs.renameSync(backup, absolute);
         throw error;
       }
     });
@@ -174,9 +243,10 @@ export class Memory {
       const names = entries.map(e => e.slice(3));
       if (names.some(p => !state.owner.files.includes(p)) || state.owner.files.some(p => !names.includes(p))) failure('Worktree includes unexpected or missing changes; inspect manually');
       for (const [relative, digest] of Object.entries(state.owner.revisions)) {
-        if (!fs.existsSync(safePath(this.root, relative)) || revision(fs.readFileSync(safePath(this.root, relative))) !== digest) failure('Owned memory file changed outside plugin; inspect manually');
+        const present = fs.existsSync(safePath(this.root, relative));
+        if (digest === null ? present : !present || revision(fs.readFileSync(safePath(this.root, relative))) !== digest) failure('Owned memory file changed outside plugin; inspect manually');
       }
-      git(this.root, ['add', '--', ...state.owner.files]);
+      git(this.root, ['add', '-A', '--', ...state.owner.files]);
       try { git(this.root, ['commit', '-m', message]); }
       catch (error) { try { git(this.root, ['reset', '--quiet', '--mixed', 'HEAD']); } catch {} throw error; }
       const commit = git(this.root, ['rev-parse', 'HEAD']);

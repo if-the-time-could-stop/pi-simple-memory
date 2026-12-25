@@ -3,10 +3,15 @@ import { Type } from 'typebox';
 import { initializeMemory, type Memory } from './core.mjs';
 
 const widgetKey = 'pi-simple-memory-pending';
+const deletionWidgetKey = 'pi-simple-memory-deletions';
 const actorOf = (ctx: ExtensionContext) => ctx.sessionManager.getSessionFile() ?? ctx.sessionManager.getSessionId();
 function render(ctx: ExtensionContext, memory: Memory | null) {
   ctx.ui.setWidget(widgetKey, memory?.hasAlert(actorOf(ctx))
     ? ['⚠ Memory write was blocked in this session. Ask the agent to retry and commit, or use /memory-dismiss to hide this reminder.']
+    : undefined);
+  const deletions = memory?.pendingDeletions(actorOf(ctx));
+  ctx.ui.setWidget(deletionWidgetKey, deletions?.paths.length
+    ? [`⚠ Memory files deleted in this session: ${deletions.paths.join(', ')}. Review the Git diff/history; /memory-ack-deletions hides this reminder.`]
     : undefined);
 }
 const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value, null, 2) }] });
@@ -29,6 +34,30 @@ export default function (pi: ExtensionAPI) {
     render(ctx, memory);
   });
   const ready = () => { if (!memory) throw new Error(startupError); return memory; };
+  const writeError = (e: unknown, ctx: ExtensionContext) => {
+    if (memory && e instanceof Error && /owned by another session|already dirty with unmanaged edits|operation is in progress|externally staged changes|Worktree has changes outside pending memory edits|HEAD changed/.test(e.message)) {
+      try { memory.setAlert(actorOf(ctx), true); render(ctx, memory); } catch {}
+    }
+    return error(e);
+  };
+  pi.on('agent_settled', (_event, ctx) => {
+    if (!memory) return;
+    try {
+      const notice = memory.pendingDeletions(actorOf(ctx));
+      if (notice?.paths.length && !notice.notified) {
+        ctx.ui.notify(`Memory file deletion: ${notice.paths.join(', ')}. Please review the change in the memory Git repository.`, 'warning');
+        memory.markDeletionsNotified(actorOf(ctx));
+      }
+      render(ctx, memory);
+    } catch (e) { ctx.ui.notify(`Could not report memory deletion: ${String(e)}`, 'error'); }
+  });
+  pi.registerCommand('memory-ack-deletions', {
+    description: 'Hide the persistent file-deletion reminder after reviewing the memory repository',
+    handler: async (_args, ctx) => {
+      try { ready().acknowledgeDeletions(actorOf(ctx)); render(ctx, memory); ctx.ui.notify('Memory deletion reminder acknowledged; no files were changed.', 'info'); }
+      catch (e) { ctx.ui.notify(e instanceof Error ? e.message : String(e), 'error'); }
+    },
+  });
   pi.registerCommand('memory-dismiss', {
     description: 'Hide this session’s blocked-memory-write reminder (does not change the repository)',
     handler: async (_args, ctx) => {
@@ -46,19 +75,23 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'memory_store', label: 'Memory: exact batch edits',
-    description: 'Treat maintaining durable memory as a normal part of every relevant task, not an operation requiring an explicit user request. After verifying lasting facts or changing configurations, update the corresponding memory before finishing; do not store guesses, transient output, credentials, or secrets. First memory_load each target file to obtain file_id, full text, and revision. Submit 1–30 exact replacements (old_text must occur once per file) and/or new Markdown files in one atomic batch. This changes the Git worktree but does NOT commit. On a write conflict, nothing is saved: report it honestly and do not claim to have remembered it. If you stored changes, use memory_commit when the semantic change is complete. The repository has one writer at a time.',
+    description: 'Treat maintaining durable memory as a normal part of every relevant task, not an operation requiring an explicit user request. After verifying lasting facts or changing configurations, update memory before finishing; do not store guesses, transient output, credentials, or secrets. This tool can CREATE a new Markdown file (operation=create, relative path and complete content; missing parent directories are created) OR REPLACE exact text in existing files (operation=replace, file_id, expected_revision, unique old_text, new_text). First memory_load each existing target file for its full current text and revision. A single batch may combine 1–30 creates and non-overlapping replaces atomically. For removal use memory_delete. Store changes the Git worktree but does NOT commit; use memory_commit when the semantic change is complete. On a write conflict nothing was saved: report it honestly. One session may write at a time.',
     parameters: Type.Object({ edits: Type.Array(Type.Union([
       Type.Object({ operation: Type.Literal('replace'), file_id: Type.String(), expected_revision: Type.String(), old_text: Type.String(), new_text: Type.String() }),
-      Type.Object({ operation: Type.Literal('create'), path: Type.String({ description: 'Relative .md path within the memory repository' }), content: Type.String() }),
+      Type.Object({ operation: Type.Literal('create'), path: Type.String({ description: 'New relative .md path; parent directories are created' }), content: Type.String() }),
     ])) }),
     async execute(_id, params, _signal, _update, ctx) {
       try { return result(ready().store(params, actorOf(ctx))); }
-      catch (e) {
-        if (memory && e instanceof Error && /owned by another session|already dirty with unmanaged edits|operation is in progress/.test(e.message)) {
-          try { memory.setAlert(actorOf(ctx), true); render(ctx, memory); } catch {}
-        }
-        return error(e);
-      }
+      catch (e) { return writeError(e, ctx); }
+    },
+  });
+  pi.registerTool({
+    name: 'memory_delete', label: 'Memory: delete a fully inspected file',
+    description: 'Delete a memory file only after memory_load({file_id}) returned its COMPLETE current content in THIS session. You must pass the exact full content as expected_content, plus its file_id and expected_revision. Search excerpts are insufficient. The plugin verifies that this session fully read this exact revision, then checks the complete contents, Git status and single-writer ownership again before deleting. Empty parent directories are removed. This edit is not committed: call memory_commit when ready. At agent completion, the user receives an explicit warning and persistent editor reminder listing deleted files. Never hide the deletion from the user.',
+    parameters: Type.Object({ file_id: Type.String(), expected_revision: Type.String(), expected_content: Type.String() }),
+    async execute(_id, params, _signal, _update, ctx) {
+      try { return result(ready().delete(params, actorOf(ctx))); }
+      catch (e) { return writeError(e, ctx); }
     },
   });
   pi.registerTool({

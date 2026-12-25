@@ -1,6 +1,6 @@
 # pi-simple-memory
 
-A small, Git-backed persistent-memory extension for Pi. No system-prompt changes, embeddings, database, automatic commits, or background model calls. Three model tools: `memory_load`, `memory_store`, `memory_commit`. The tools describe the expected workflow to the agent.
+A small, Git-backed persistent-memory extension for Pi. No system-prompt changes, embeddings, database, automatic commits, or background model calls. Four model tools: `memory_load`, `memory_store`, `memory_delete`, `memory_commit`. The tools describe the expected workflow to the agent.
 
 ## Set up
 
@@ -28,12 +28,15 @@ Restart Pi or use `/reload` after installing or changing the config. On Pi start
 
 - `memory_load({query})`: find matching Markdown files; results include `file_id` and excerpts. Search is simple case-insensitive substring matching, not semantic search.
 - `memory_load({file_id})`: read full current text and `revision` before editing. `memory_load({status:true})` shows pending write status.
-- `memory_store({edits:[...]})`: one atomic batch of exact replacements or creations. Each replacement requires `file_id`, `expected_revision`, `old_text`, `new_text`. `old_text` must match exactly once in its file's **pre-edit** contents; overlapping changes fail. Create requires a relative Markdown `path` and `content`. No globbing or fuzzy matching. Store changes the worktree, **not** Git history.
-- `memory_commit({message})`: the agent supplies the meaningful message and decides when the semantic change is complete. The plugin checks HEAD, staging, worktree files, and file hashes before committing. It never commits unrelated files.
+- `memory_store({edits:[...]})`: one atomic batch of exact replacements **and/or new files**. Each replacement requires `operation:"replace"`, `file_id`, `expected_revision`, `old_text`, `new_text`. `old_text` must match exactly once in its file's **pre-edit** contents; overlapping changes fail. A new file uses `operation:"create"`, a relative Markdown `path`, and `content`; missing parent directories are created. No globs or fuzzy matching. Store changes the worktree, **not** Git history.
+- `memory_delete({file_id,expected_revision,expected_content})`: delete a tracked Markdown file only after the **same Pi session** has loaded its **complete current text** with `memory_load({file_id})`. The plugin verifies the full text and revision again, then removes the file and now-empty parent directories. A newly created, still-uncommitted file cannot be deleted through this tool; commit first or reconcile manually.
+- `memory_commit({message})`: the agent supplies the meaningful message and decides when the semantic change is complete. The plugin checks HEAD, staging, worktree files, and file hashes before committing, including deleted files. It never commits unrelated files.
 
 One Pi session owns the dirty memory repository until it commits. A different session's store fails without touching files. Other sessions can still read; affected files are marked uncommitted. Manual edits to the repository are allowed, but may require manual cleanup before the plugin can write again.
 
-If a store is blocked by another session or an unmanaged dirty repository, a **persistent widget above the Pi editor** reminds that session to retry. The widget is cleared only by a successful non-empty commit in that session or `/memory-dismiss` (dismiss only hides the reminder, not the unsaved fact). The widget does not show an internal session ID. It is restored when that Pi session is resumed.
+If a write is blocked by another session or an unmanaged dirty repository, a **persistent widget above the Pi editor** reminds that session to retry. The widget is cleared only by a successful non-empty commit in that session or `/memory-dismiss` (dismiss only hides the reminder, not the unsaved fact). The widget does not show an internal session ID. It is restored when that Pi session is resumed.
+
+After any successful `memory_delete`, when the agent finishes its run Pi **explicitly warns the user** with the deleted file paths. A separate reminder remains above the editor even after commit and across session restarts, until `/memory-ack-deletions` is run. These notices are stored in Git metadata (not committed with memory content). Review the worktree diff or Git history before acknowledging.
 
 ## Manual maintenance / failure recovery
 
@@ -41,7 +44,8 @@ This repository is normal, human-editable Git. Check `git status` and `git diff`
 
 - `pi-simple-memory-owner.json`: owner session and exact file versions while there are pending edits.
 - `pi-simple-memory-mutex/`: short operation lock. If a Pi process crashes during an operation, verify no process is writing before removing a stale mutex.
-- `pi-simple-memory-alert-*.json`: per-session editor reminders.
+- `pi-simple-memory-alert-*.json`: per-session blocked-write reminders.
+- `pi-simple-memory-deletions-*.json`: per-session deletion notices awaiting acknowledgement.
 
 If the owner session is gone, inspect the diff, then manually commit, reset, or edit the memory repo. **After** reconciling it to a clean state, remove `.git/pi-simple-memory-owner.json`; do not delete this metadata while another Pi is actively editing. A repository using a Git worktree may have a `.git` file rather than directory; use `git rev-parse --git-dir` to locate these files. Git commits performed outside the plugin require the same owner-metadata cleanup. There is intentionally no force-unlock command in the plugin.
 
