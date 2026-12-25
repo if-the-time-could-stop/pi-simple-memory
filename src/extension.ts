@@ -67,7 +67,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'memory_load', label: 'Memory: search, read, or status',
-    description: 'Read the durable, human-editable Git memory repository. Use query to find relevant files, then file_id to read the complete current text and revision before editing; status reports pending writes. Search excerpts are not authoritative. Uncommitted content may be incomplete. Use memory when a task involves local setup, paths, servers, deployments, or prior operating decisions.',
+    description: 'Read the durable, human-editable Git memory repository. Search query first (exact phrase ranked highest; space-separated keywords also match individually), then use file_id to read the complete current text and revision before editing. Status reports pending writes. Search excerpts are not authoritative. Uncommitted content may be incomplete. Use memory when a task involves local setup, paths, servers, deployments, or prior operating decisions.',
     parameters: Type.Object({ query: Type.Optional(Type.String()), file_id: Type.Optional(Type.String()), status: Type.Optional(Type.Boolean()) }),
     async execute(_id, params, _signal, _update, ctx) {
       try { return result(ready().load(params, actorOf(ctx))); } catch (e) { return error(e); }
@@ -96,14 +96,21 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerTool({
     name: 'memory_commit', label: 'Memory: commit completed changes',
-    description: 'Commit this session’s pending memory edits as ONE meaningful semantic change. Supply your own accurate Git commit message; the plugin will never invent one. Commit only when the memory edit is complete. This tool rechecks HEAD, worktree, staged changes, and exact file versions; it refuses foreign or manually changed content. A successful non-empty commit clears this session’s blocked-write reminder. If not ready, leave edits pending and tell the user.',
+    description: 'Commit this session’s pending memory edits as ONE meaningful semantic change. Supply your own accurate Git commit message; the plugin will never invent one. Commit only when the memory edit is complete. This tool rechecks HEAD, worktree, staged changes, and exact file versions; it refuses foreign or manually changed content. If pushOnCommit is configured, it pushes after a successful local commit. A push failure is reported as an error, but the LOCAL COMMIT ALREADY SUCCEEDED: do not retry memory_commit; repair the remote and push manually. A successful non-empty commit clears this session’s blocked-write reminder. If not ready, leave edits pending and tell the user.',
     parameters: Type.Object({ message: Type.String() }),
     async execute(_id, params, _signal, _update, ctx) {
       try {
         const value = ready().commit(params, actorOf(ctx));
         memory!.setAlert(actorOf(ctx), false); render(ctx, memory);
         return result(value);
-      } catch (e) { return error(e); }
+      } catch (e) {
+        if (e instanceof Error && e.name === 'MemoryPushError') {
+          try { memory!.setAlert(actorOf(ctx), false); render(ctx, memory); } catch {}
+          ctx.ui.notify(e.message, 'error'); // Raw git push stderr, not a paraphrase.
+          return { ...result({ error: 'Push failed after local commit', commit: (e as Error & { commit?: string }).commit, push_error: e.message }), isError: true };
+        }
+        return error(e);
+      }
     },
   });
 }

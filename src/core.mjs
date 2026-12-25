@@ -47,8 +47,9 @@ function listMarkdown(root, dir = root) {
   return files.sort();
 }
 export class Memory {
-  constructor(repository) {
+  constructor(repository, { pushOnCommit = false } = {}) {
     this.root = fs.realpathSync(path.resolve(repository));
+    this.pushOnCommit = pushOnCommit;
     if (git(this.root, ['rev-parse', '--show-toplevel']) !== this.root) failure('Memory repository must be its own Git worktree');
     git(this.root, ['rev-parse', 'HEAD']); // Require an initial commit.
     this.gitdir = path.resolve(this.root, git(this.root, ['rev-parse', '--git-dir']));
@@ -76,15 +77,22 @@ export class Memory {
     }
     const q = String(query ?? '').trim().toLowerCase();
     if (!q) failure('Supply query, file_id, or status');
+    // Exact phrases rank first; space-separated queries fall back to ranked keyword matches.
+    // This is lexical matching, not stemming or semantic search.
+    const terms = [...new Set(q.split(/\s+/).filter(Boolean))];
     const hits = [];
     for (const relative of listMarkdown(this.root)) {
       const text = fs.readFileSync(safePath(this.root, relative), 'utf8');
-      const idx = text.toLowerCase().indexOf(q);
-      if (idx < 0 && !relative.toLowerCase().includes(q)) continue;
-      hits.push({ file_id: idFor(relative), path: relative, excerpt: text.slice(Math.max(0, idx < 0 ? 0 : idx - 100), Math.min(text.length, (idx < 0 ? 0 : idx) + 300)), uncommitted: !!state.owner?.files.includes(relative) && state.owner.actor !== actor });
-      if (hits.length >= 20) break;
+      const lower = text.toLowerCase();
+      const exact = lower.includes(q) || relative.toLowerCase().includes(q);
+      const matched = terms.filter(term => lower.includes(term) || relative.toLowerCase().includes(term));
+      if (!matched.length) continue;
+      const idx = lower.indexOf(exact ? q : matched[0]);
+      const excerpt = text.slice(Math.max(0, idx < 0 ? 0 : idx - 100), Math.min(text.length, (idx < 0 ? 0 : idx) + 300));
+      hits.push({ file_id: idFor(relative), path: relative, excerpt, matched_terms: matched, exact_phrase: exact, uncommitted: !!state.owner?.files.includes(relative) && state.owner.actor !== actor, score: (exact ? 1000 : 0) + matched.length * 10 + matched.filter(term => relative.toLowerCase().includes(term)).length * 3 });
     }
-    return { hits, ...overview };
+    hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    return { hits: hits.slice(0, 20).map(({ score, ...hit }) => hit), ...overview };
   }
   store({ edits }, actor) {
     return this.withLock(() => {
@@ -251,7 +259,21 @@ export class Memory {
       catch (error) { try { git(this.root, ['reset', '--quiet', '--mixed', 'HEAD']); } catch {} throw error; }
       const commit = git(this.root, ['rev-parse', 'HEAD']);
       fs.unlinkSync(this.ownerFile);
-      return { commit, message, files: state.owner.files };
+      if (this.pushOnCommit) {
+        try {
+          execFileSync('git', ['-C', this.root, 'push'], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+            env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+          });
+        } catch (e) {
+          const raw = String(e.stderr || e.stdout || e.message);
+          const error = new Error(raw);
+          error.name = 'MemoryPushError';
+          error.commit = commit; // The local commit succeeded. A later manual push is safe.
+          throw error;
+        }
+      }
+      return { commit, message, files: state.owner.files, pushed: this.pushOnCommit };
     });
   }
   alertFile(actor) { return path.join(this.gitdir, `pi-simple-memory-alert-${hash(actor).slice(0,24)}.json`); }
@@ -269,10 +291,10 @@ export function initializeMemory(configPath = defaultConfigPath()) {
   let data;
   try { data = jsonFile(configPath); }
   catch (e) { pathError(`Cannot read config ${configPath}: ${e.message}`); }
-  if (data !== null && (typeof data !== 'object' || Array.isArray(data) || typeof data.repository !== 'string' || !data.repository.trim())) {
-    pathError(`Invalid config ${configPath}; expected {"repository":"~/path/to/repo"}`);
+  if (data !== null && (typeof data !== 'object' || Array.isArray(data) || (data.repository !== undefined && (typeof data.repository !== 'string' || !data.repository.trim())) || (data.pushOnCommit !== undefined && typeof data.pushOnCommit !== 'boolean'))) {
+    pathError(`Invalid config ${configPath}; expected optional repository path and boolean pushOnCommit`);
   }
-  const configured = data !== null;
+  const configured = data?.repository !== undefined;
   const target = path.resolve(expandHome(configured ? data.repository : defaultRepository()));
   let exists = false;
   try { fs.lstatSync(target); exists = true; }
@@ -303,6 +325,6 @@ export function initializeMemory(configPath = defaultConfigPath()) {
       git(target, ['-c', 'user.name=pi-simple-memory', '-c', 'user.email=pi-simple-memory@localhost', 'commit', '--allow-empty', '-m', 'Initialize memory repository']);
     } catch (e) { pathError(`Could not initialize ${target}: ${e.message}`); }
   }
-  try { return { memory: new Memory(target), initialized: initialize, repository: target, configured }; }
+  try { return { memory: new Memory(target, { pushOnCommit: data?.pushOnCommit ?? false }), initialized: initialize, repository: target, configured }; }
   catch (e) { pathError(`${target}: ${e.message}`); }
 }

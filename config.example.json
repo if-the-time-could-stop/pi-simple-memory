@@ -1,3 +1,4 @@
 {
-  "repository": "~/portable/memory"
+  "repository": "~/portable/memory",
+  "pushOnCommit": false
 }

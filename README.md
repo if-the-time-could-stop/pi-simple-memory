@@ -15,10 +15,10 @@ pi -e ./src/extension.ts
 The default memory repository is **`~/.pi/agent/memory-repo`** (under `PI_CODING_AGENT_DIR` when set). No config file is necessary. To choose another path, create `~/.pi/agent/pi-simple-memory.json`:
 
 ```json
-{ "repository": "~/portable/memory" }
+{ "repository": "~/portable/memory", "pushOnCommit": false }
 ```
 
-Only one setting currently exists: `repository`, an absolute or `~/`-relative path. Pi's agent directory may be changed with `PI_CODING_AGENT_DIR`; in that case place `pi-simple-memory.json` there. The memory repository is **separate** from this extension's source repository.
+Settings: `repository` is an absolute or `~/`-relative path; `pushOnCommit` is a boolean, **false by default**. When true, `memory_commit` first commits locally, then invokes `git push` using the repository's normal upstream. Configure a Git remote/upstream and working non-interactive authentication first. If push fails, the local commit remains intact; Pi shows the raw Git error in the TUI and returns an error result with the local commit hash. Repair the remote and push manually—do **not** repeat `memory_commit`. Pi's agent directory may be changed with `PI_CODING_AGENT_DIR`; in that case place `pi-simple-memory.json` there. The memory repository is **separate** from this extension's source repository.
 
 Restart Pi or use `/reload` after installing or changing the config. On Pi startup, if the selected repository path does not exist or is an **empty directory**, the extension creates it, initializes Git and makes an empty initial commit. Pi immediately displays a warning so you can catch a typo in the path. An existing nonempty Git repository with an initial commit is left intact. An existing file, a nonempty non-Git directory, a nested directory inside another Git repository, or invalid config is an error: **all memory tools refuse calls** and report that the repository path may be incorrect. The extension never initializes or overwrites such paths. The plugin is not an instruction file; it does not modify `AGENTS.md` or the system prompt.
 
@@ -26,11 +26,11 @@ Restart Pi or use `/reload` after installing or changing the config. On Pi start
 
 ## Tools
 
-- `memory_load({query})`: find matching Markdown files; results include `file_id` and excerpts. Search is simple case-insensitive substring matching, not semantic search.
+- `memory_load({query})`: find matching Markdown files; results include `file_id`, excerpts and matched keywords. Exact phrases rank first; otherwise whitespace-separated keywords are matched individually and ranked by match count. This is lexical search, not semantic search. For example, `bc-1 辰星` finds a file even when those words are not adjacent.
 - `memory_load({file_id})`: read full current text and `revision` before editing. `memory_load({status:true})` shows pending write status.
 - `memory_store({edits:[...]})`: one atomic batch of exact replacements **and/or new files**. Each replacement requires `operation:"replace"`, `file_id`, `expected_revision`, `old_text`, `new_text`. `old_text` must match exactly once in its file's **pre-edit** contents; overlapping changes fail. A new file uses `operation:"create"`, a relative Markdown `path`, and `content`; missing parent directories are created. No globs or fuzzy matching. Store changes the worktree, **not** Git history.
 - `memory_delete({file_id,expected_revision,expected_content})`: delete a tracked Markdown file only after the **same Pi session** has loaded its **complete current text** with `memory_load({file_id})`. The plugin verifies the full text and revision again, then removes the file and now-empty parent directories. A newly created, still-uncommitted file cannot be deleted through this tool; commit first or reconcile manually.
-- `memory_commit({message})`: the agent supplies the meaningful message and decides when the semantic change is complete. The plugin checks HEAD, staging, worktree files, and file hashes before committing, including deleted files. It never commits unrelated files.
+- `memory_commit({message})`: the agent supplies the meaningful message and decides when the semantic change is complete. The plugin checks HEAD, staging, worktree files, and file hashes before committing, including deleted files. It never commits unrelated files. With `pushOnCommit: true`, it also pushes **after** committing locally.
 
 One Pi session owns the dirty memory repository until it commits. A different session's store fails without touching files. Other sessions can still read; affected files are marked uncommitted. Manual edits to the repository are allowed, but may require manual cleanup before the plugin can write again.
 

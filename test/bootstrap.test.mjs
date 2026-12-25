@@ -40,7 +40,7 @@ test('default path when config is missing and invalid config is not treated as d
     const first = initializeMemory();
     assert.equal(first.repository, path.join(agentDir, 'memory-repo'));
     assert.equal(first.configured, false);
-    fs.writeFileSync(config, '{}');
+    fs.writeFileSync(config, '{"repository":42}');
     assert.throws(() => initializeMemory(config), /记忆库路径可能设置不正确.*Invalid config/);
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
