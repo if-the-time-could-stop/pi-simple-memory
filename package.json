@@ -1,0 +1,9 @@
+{
+  "name": "pi-simple-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Small Git-backed single-writer memory extension for Pi",
+  "pi": { "extensions": ["./src/extension.ts"] },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}
